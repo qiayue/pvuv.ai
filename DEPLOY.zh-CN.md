@@ -275,18 +275,19 @@ npx wrangler tail -c workers/consumer/wrangler.toml
 
 ## 定时任务（自动）
 
-`cron` worker 有两个触发（`workers/cron/wrangler.toml`），部署即生效，无需额外配置：
+`cron` worker 有三个触发（`workers/cron/wrangler.toml`），部署即生效，无需额外配置：
 
 | 计划 | 任务 |
 |---|---|
 | `5 * * * *`（每小时） | 从原始事件 + 会话重算最近几天的日 rollup，让卡片/图表保持新鲜、刚结束的一天定稿。 |
+| `*/5 * * * *`（每 5 分钟） | 推进在控制台里发起的「单站独立存储」搬家（见 [docs/scaling-plan.zh-CN.md](./docs/scaling-plan.zh-CN.md)）。没有搬家时什么也不做。 |
 | `30 3 * * *`（每天） | 群体/批量分析（指纹簇、IP 段簇、cookie 重置农场、会话内身份漂移、二部图分数传播 → KV 黑名单 + 批量重判）、基线**与分布形态**异常检测 → `anomaly_reports`，然后执行**保留清理**（见下一节），最后——仅当你配置了令牌时——拉取 Cloudflare 边缘请求数（见下文）。 |
 
 所有阈值都从你的 config 读取（`config.example.toml` / `config.local.toml` 里的
 `[population]`、`[anomaly]`、`[distribution]`、`[retention]`），不硬编码——调完
 记得重新生成 config（`npm run config:gen`）并重新部署 `cron`。
 
-> **绝对不要在 Cloudflare 面板里编辑这两个触发器。** 面板的 cron 编辑器是一个
+> **绝对不要在 Cloudflare 面板里编辑这些触发器。** 面板的 cron 编辑器是一个
 > 「每 N 分钟 / 每 N 小时」的构造器，表达不了「每天固定时刻」，所以你哪怕只是
 > **点开** `30 3 * * *` 再保存，它就会把表达式改写成它能表示的最近预设。wrangler
 > 不会把这个改动同步回来，而 worker 是按 cron 字符串精确匹配分发的——于是每日任务
@@ -300,7 +301,7 @@ npx wrangler tail -c workers/consumer/wrangler.toml
 > 「最多一小时」。
 >
 > 要改计划，请编辑 `workers/cron/wrangler.toml` 后重新部署。若已经跑偏：在面板里
-> 把**两个**触发器都删掉，然后 `npm run deploy:cron` 让 wrangler 重建，确认面板
+> 把**所有**触发器都删掉，然后 `npm run deploy:cron` 让 wrangler 重建，确认面板
 > 显示为 *At 03:30* 和 *At 5 minutes past the hour*。
 
 ## 存储与保留（把 D1 控制在合理大小）
@@ -350,6 +351,17 @@ npx wrangler d1 info pvuv-db
 任务。显示的大小可能滞后：SQLite 会先把释放的页标记为可复用，文件不会立刻缩小。
 如果你需要下钻回看超过 90 天，先看面板里各分区的大小再上调 `raw_events_days`——
 趋势图等任何时间范围本来就由汇总表覆盖。
+
+### 单站独立存储（大流量站点）
+
+D1 同一时间只执行一条查询，同一个库里的所有站点共用一条写入通道。流量大的站可以把
+访客数据搬进**它自己的 SQLite Durable Object**：⚙ 设置 →「存储与保留」→「单站独立
+存储」→「搬到独立存储」。后台大约一天搬完，期间不停服；也能用同样的方式搬回 D1。每个
+独立存储有自己的容量上限，这个站也不再占 D1 的 10 GB。小站搬了没有好处。细节、限制、
+哪些分析不跨库：[docs/scaling-plan.zh-CN.md](./docs/scaling-plan.zh-CN.md)。
+
+Durable Object 类在 `consumer` worker 里，其他 worker 用 `script_name` 绑定它，所以
+`deploy:all` 先部署 consumer。
 
 ## 控制台里有什么
 
@@ -651,7 +663,19 @@ npm run deploy:all            # ingest + consumer + api + console + cron
 npm run deploy:proxy          # 仅当你用了第一方反代
 ```
 
-从 0.1.0 之前的部署升级（全新安装在第 6 步已应用全部 21 个迁移，可跳过下面这些）：
+升级到「单站独立存储」版本（未发布）：
+
+- **顺序：先迁移，再 consumer，再其他。** 先 `npm run db:migrate:remote`（迁移 0022
+  加 `sites.store` 列和 `site_store_moves` 表），再 `npm run deploy:all`（它先部署
+  `consumer`）。consumer 里定义了其他 worker 要绑定的 `SiteStore` Durable Object，
+  而且新旧两种队列消息（一条事件一条消息 / 一个请求一条消息）都认。旧 consumer 配新
+  ingest 会丢掉新格式的消息，所以如果你逐个部署，先部署 consumer。
+- **新的定时触发** `*/5 * * * *`（推进搬家），`npm run deploy:cron` 会建好，不要在
+  面板里手动加。
+- **不会自动搬任何站。** 所有站点都留在 D1（`store = 'd1'`），直到你手动搬。写入链路的
+  改动（批内合并 upsert、重投恰好一次、按消息退避重试、ingest 日志抽样 10%）对所有站生效。
+
+从 0.1.0 之前的部署升级（全新安装在第 6 步已应用全部迁移，可跳过下面这些）：
 
 - **必须先跑迁移，再部署 worker。** 这是本次唯一对顺序有要求的一步。事件分区会自我
   修复（consumer 和每小时 cron 会自动补列），但 `sessions.had_pointer` 只能靠迁移

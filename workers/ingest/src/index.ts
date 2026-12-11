@@ -47,7 +47,7 @@ export interface Env {
   DB: D1Database;
   BLOCKLIST: KVNamespace;
   SITE_CONFIG: KVNamespace;
-  INGEST_QUEUE: Queue<EventRow>;
+  INGEST_QUEUE: Queue<unknown>;
   /** Secret via `wrangler secret put HMAC_KEY` — never in any file. */
   HMAC_KEY: string;
   /** Optional (§12): shared secret with a first-party reverse proxy. When a
@@ -241,7 +241,15 @@ async function handleIngest(request: Request, env: Env, ctx: ExecutionContext): 
   if (rows.length === 0) return respond(204);
 
   try {
-    await env.INGEST_QUEUE.sendBatch(rows.map((body) => ({ body })));
+    // One message per request (`{ v: 2, rows }`), not one per event: Queues
+    // limits messages per second per queue (5,000 —
+    // https://developers.cloudflare.com/queues/platform/limits/, checked
+    // 2026-12-11), so packing a request's events raises the ceiling and halves
+    // the per-message overhead. A pathological oversized request falls back to
+    // one message per event (each message must stay under 128 KB).
+    const packed = { v: 2, rows };
+    if (JSON.stringify(packed).length < 100_000) await env.INGEST_QUEUE.send(packed);
+    else await env.INGEST_QUEUE.sendBatch(rows.map((body) => ({ body })));
   } catch (err) {
     console.error('queue send failed', err);
     return respond(503);
@@ -388,8 +396,26 @@ export interface SiteConfig {
   shadow_until: number | null;
 }
 
+/**
+ * Isolate-memory layer in front of the KV cache: a busy site sends many
+ * requests to the same isolate, and each used to cost a KV read. A config
+ * change (console write-through to KV) is seen here within SITE_MEM_TTL_MS.
+ */
+const SITE_MEM_TTL_MS = 30_000;
+const siteMem = new Map<string, { v: SiteConfig | null; at: number }>();
+
 async function getSiteConfig(env: Env, siteId: string): Promise<SiteConfig | null> {
   if (!/^[A-Za-z0-9]{4,16}$/.test(siteId)) return null;
+  const now = Date.now();
+  const hit = siteMem.get(siteId);
+  if (hit && now - hit.at < SITE_MEM_TTL_MS) return hit.v;
+  const v = await getSiteConfigKv(env, siteId);
+  if (siteMem.size > 2000) siteMem.clear();
+  siteMem.set(siteId, { v, at: now });
+  return v;
+}
+
+async function getSiteConfigKv(env: Env, siteId: string): Promise<SiteConfig | null> {
   const key = `site:${siteId}`;
 
   const cached = await env.SITE_CONFIG.get<SiteConfig & { __miss?: true }>(key, 'json');
@@ -505,11 +531,26 @@ function requestOriginHost(request: Request): string | null {
 // checked here so confirmed clusters affect realtime scoring immediately.
 // ---------------------------------------------------------------------------
 
+/** Blocklist answers cached per isolate for a minute: the list is rewritten
+ *  once a day, and a visitor's requests (one per pageview plus behavior
+ *  carriers) mostly land on the same isolate. */
+const BL_MEM_TTL_MS = 60_000;
+const blMem = new Map<string, { hit: boolean; at: number }>();
+
+async function blocklistKey(kv: KVNamespace, key: string): Promise<boolean> {
+  const now = Date.now();
+  const c = blMem.get(key);
+  if (c && now - c.at < BL_MEM_TTL_MS) return c.hit;
+  const hit = (await kv.get(key)) !== null;
+  if (blMem.size > 5000) blMem.clear();
+  blMem.set(key, { hit, at: now });
+  return hit;
+}
+
 async function isBlocklisted(kv: KVNamespace, ip24: string | null, fp: string | null): Promise<boolean> {
-  const checks: Promise<string | null>[] = [];
-  if (ip24) checks.push(kv.get(`bl:ip24:${ip24}`));
-  if (fp) checks.push(kv.get(`bl:fp:${fp}`));
+  const checks: Promise<boolean>[] = [];
+  if (ip24) checks.push(blocklistKey(kv, `bl:ip24:${ip24}`));
+  if (fp) checks.push(blocklistKey(kv, `bl:fp:${fp}`));
   if (checks.length === 0) return false;
-  const results = await Promise.all(checks);
-  return results.some((r) => r !== null);
+  return (await Promise.all(checks)).some(Boolean);
 }

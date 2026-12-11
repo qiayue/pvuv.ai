@@ -21,11 +21,14 @@
 
 import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from './queries';
 import { verifySession } from './auth';
+import { siteDb } from '../../../shared/store';
 import { bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
 import { hmacSign } from '../../../shared/ids';
 
 export interface Env {
   DB: D1Database;
+  /** per-site stores (shared/store.ts); optional so an older config still runs */
+  SITE_STORE?: DurableObjectNamespace;
   /** Secrets via `wrangler secret put` — never in any file. */
   HMAC_KEY: string;
   API_TOKEN: string;
@@ -90,7 +93,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     const rows = await env.DB.prepare(
       `SELECT site_id, timezone FROM sites WHERE ${where.join(' AND ')}`,
     ).bind(...binds).all<{ site_id: string; timezone: string | null }>();
-    return json(await sitesSummary(env.DB, rows.results, url.searchParams.get('period')));
+    return json(await sitesSummary(env.DB, rows.results, url.searchParams.get('period'), (id) => siteDb(env, id)));
   }
 
   const m = url.pathname.match(/^\/v1\/sites\/([A-Za-z0-9]{4,16})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
@@ -98,27 +101,29 @@ async function route(request: Request, env: Env): Promise<Response> {
   const [, siteId, resource, subId, subResource] = m;
 
   await authorize(request, env, siteId);
+  // D1, or the site's own store once it has been moved there (shared/store.ts)
+  const db = await siteDb(env, siteId);
 
   // period is resolved in the site's own timezone (rollups are keyed on it)
   const period = parsePeriod(url.searchParams.get('period'), await siteTimezone(env.DB, siteId));
   const q = url.searchParams;
   const filters = parseFilters(q.get('filters'));
 
-  if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
-  if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters));
+  if (resource === 'realtime') return json(await realtime(db, siteId, Date.now()));
+  if (resource === 'overview') return json(await overview(db, siteId, period, filters));
   if (resource === 'timeseries') {
-    return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
+    return json(await timeseries(db, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
   }
   if (resource === 'breakdown') {
-    return json(await breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
+    return json(await breakdown(db, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
   }
-  if (resource === 'quality') return json(await quality(env.DB, siteId, period, filters));
-  if (resource === 'vitals') return json(await vitals(env.DB, siteId, period, filters));
-  if (resource === 'ctit') return json(await conversionTiming(env.DB, siteId, period));
-  if (resource === 'adguard') return json(await adguardImpact(env.DB, siteId, period));
-  if (resource === 'edge') return json(await edge(env.DB, siteId, period));
-  if (resource === 'alerts') return json(await alerts(env.DB, siteId, period, filters));
-  if (resource === 'anomalies') return json(await anomalies(env.DB, siteId));
+  if (resource === 'quality') return json(await quality(db, siteId, period, filters));
+  if (resource === 'vitals') return json(await vitals(db, siteId, period, filters));
+  if (resource === 'ctit') return json(await conversionTiming(db, siteId, period));
+  if (resource === 'adguard') return json(await adguardImpact(db, siteId, period));
+  if (resource === 'edge') return json(await edge(db, siteId, period));
+  if (resource === 'alerts') return json(await alerts(db, siteId, period, filters));
+  if (resource === 'anomalies') return json(await anomalies(db, siteId));
   // funnel: ad-hoc `steps`, or a saved funnel by `funnel_id` (so an agent can
   // ask about "the checkout funnel" without being told its steps)
   if (resource === 'funnels') {
@@ -137,27 +142,27 @@ async function route(request: Request, env: Env): Promise<Response> {
       fsteps = parseFunnelSteps(row.steps);
     }
     if (resource === 'funnel_dropoff') {
-      return json(await funnelDropoff(env.DB, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
+      return json(await funnelDropoff(db, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
         parseInt(q.get('limit') ?? '50', 10)));
     }
-    return json(await funnel(env.DB, siteId, period, fsteps, filters, { breakdown: q.get('breakdown') }));
+    return json(await funnel(db, siteId, period, fsteps, filters, { breakdown: q.get('breakdown') }));
   }
   if (resource === 'traffic') {
-    return json(await traffic(env.DB, siteId, period, {
+    return json(await traffic(db, siteId, period, {
       verdict: q.get('verdict'),
       minScore: q.has('min_score') ? parseInt(q.get('min_score')!, 10) : undefined,
       limit: parseInt(q.get('limit') ?? '50', 10),
     }, filters));
   }
   if (resource === 'visitors' && !subId) {
-    return json(await visitorsList(env.DB, siteId, period, {
+    return json(await visitorsList(db, siteId, period, {
       path: q.get('path'),
       verdict: q.get('verdict'),
       limit: parseInt(q.get('limit') ?? '50', 10),
     }));
   }
   if (resource === 'visitors' && subId && subResource === 'profile') {
-    return json(await visitorProfile(env.DB, siteId, subId, period));
+    return json(await visitorProfile(db, siteId, subId, period));
   }
 
   return json({ error: 'not found' }, 404);

@@ -13,6 +13,8 @@
  * CONFIG.anomaly (§21) with in-code defaults as a fallback.
  */
 
+import { routedDb, type StoreEnv } from '../../../shared/store';
+import { sitesByStore } from './stores';
 import { CONFIG } from '../../../shared/config.gen';
 import { localYMD, localDaySpan, addDays, dayStr } from '../../../shared/tz';
 import { monthSuffix, eventsTableName } from '../../../shared/events';
@@ -38,20 +40,26 @@ const mean = (a: number[]): number => (a.length ? a.reduce((s, x) => s + x, 0) /
 const mk = (dimension: string, kind: 'spike' | 'drop' | 'concentration', baseline: number, actual: number, deviation: number, message: string, extra: Record<string, unknown> = {}): Finding =>
   ({ dimension, baseline, actual, deviation, evidence: JSON.stringify({ kind, message, ...extra }) });
 
-export async function runAnomalyDetection(env: { DB: D1Database }, now = Date.now()): Promise<void> {
+export async function runAnomalyDetection(env: StoreEnv, now = Date.now()): Promise<void> {
   const C = { ...ANOMALY_DEFAULTS, ...(CONFIG.anomaly ?? {}) };
   const D = { ...DIST_DEFAULTS, ...(CONFIG.distribution ?? {}) };
-  const db = env.DB;
-  const existing = await existingEventTables(db);
-  const sites = await db.prepare(
-    "SELECT site_id, COALESCE(timezone, 'UTC') AS tz FROM sites WHERE status = 'active'",
-  ).all<{ site_id: string; tz: string }>();
+  const existing = await existingEventTables(env.DB);
+  const { d1, own } = await sitesByStore(env);
 
   let flagged = 0;
-  for (const site of sites.results) {
-    flagged += await analyzeSite(db, site.site_id, site.tz, now, C, D, existing);
+  for (const site of d1) {
+    flagged += await analyzeSite(env.DB, site.site_id, site.timezone, now, C, D, existing);
   }
-  console.log(`anomaly: scanned ${sites.results.length} site(s), flagged ${flagged}`);
+  // a site in its own store: raw data and rollups there, reports to D1
+  for (const site of own) {
+    try {
+      const db = routedDb(env, site.site_id);
+      flagged += await analyzeSite(db, site.site_id, site.timezone, now, C, D, await existingEventTables(db));
+    } catch (err) {
+      console.error(`anomaly: store analysis failed for ${site.site_id}`, err);
+    }
+  }
+  console.log(`anomaly: scanned ${d1.length + own.length} site(s), flagged ${flagged}`);
 }
 
 async function analyzeSite(

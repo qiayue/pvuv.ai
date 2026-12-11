@@ -408,6 +408,7 @@ All lookups are edge-local: `cf.asn` for datacenter, request-header completeness
 
 - **Raw layer:** `events_YYYYMM` monthly-partitioned; `sessions`; `identities`; `visitor_profiles`.
 - **Aggregate layer:** `rollup_page_daily`, `rollup_source_daily`, `rollup_site_daily`. Dashboards hit aggregate tables 95% of the time.
+- **Where the raw layer lives:** in the shared D1 by default. A busy site can move its raw layer and its own copy of the aggregate layer into a per-site SQLite Durable Object (`SiteStore`); `sites.store` records which (migration 0022), D1 keeps a copy of its rollups for cross-site views, and moves are tracked in `site_store_moves`. See [docs/SCALING.md](./docs/SCALING.md).
 - **External layer (optional):** `rollup_edge_daily`, `rollup_edge_agent_daily` — Cloudflare edge request counts (§6.7). Populated only when a Cloudflare API token is configured; empty otherwise, and never joined into any of the layers above.
 
 ### 9.2 D1 schema (M1 DDL)

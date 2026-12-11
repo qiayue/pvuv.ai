@@ -302,12 +302,13 @@ that `POST /in` returns **204**. Data timeline:
 
 ## Scheduled jobs (automatic)
 
-The `cron` worker runs two triggers (`workers/cron/wrangler.toml`), no setup
+The `cron` worker runs three triggers (`workers/cron/wrangler.toml`), no setup
 beyond deploying it:
 
 | Schedule | Job |
 |---|---|
 | `5 * * * *` (hourly) | Recompute the recent daily rollups from raw events + sessions, so cards/charts stay fresh and the just-closed day settles. |
+| `*/5 * * * *` (every 5 min) | Advances any per-site store move started in the console ([docs/SCALING.md](./docs/SCALING.md)). Does nothing when no move is running. |
 | `30 3 * * *` (daily) | Population/batch analysis (fingerprint & IP-segment clusters, cookie-reset farms, session identity drift, bipartite score propagation → KV blocklist + batch re-verdict), baseline **and distribution-shape** anomaly detection → `anomaly_reports`, then the **retention purge** (next section), and finally — only if you configured one — the Cloudflare edge-request pull (see below). |
 
 All thresholds are read from your config (`[population]`, `[anomaly]`,
@@ -392,6 +393,20 @@ nightly runs. The reported size may lag: SQLite marks freed pages for reuse
 before the file shrinks. If you need dashboards to reach further back than
 90 days, raise `raw_events_days` only after checking the partition sizes
 the panel shows — the rollups already cover any range for the charts.
+
+### Per-site stores (busy sites)
+
+D1 runs one query at a time, so all sites in one database share a single write
+lane. A busy site can keep its visitor data in **its own SQLite Durable
+Object** instead: ⚙ Settings → **Storage & retention** → *Per-site stores* →
+*Move to own store*. The move runs in the background over about a day with no
+downtime, and can be moved back the same way. Each store has its own size
+limit, so the site also stops counting toward D1's 10 GB. Small sites gain
+nothing from moving. Details, limits and what is not shared across stores:
+[docs/SCALING.md](./docs/SCALING.md).
+
+The Durable Object class lives in the `consumer` worker. The other workers bind
+to it by `script_name`, which is why `deploy:all` deploys the consumer first.
 
 ## What the console shows
 
@@ -738,7 +753,23 @@ npm run deploy:all            # ingest + consumer + api + console + cron
 npm run deploy:proxy          # ONLY if you use the first-party reverse proxy
 ```
 
-Upgrading a pre-0.1.0 deployment (fresh installs get all 21 migrations in step 6
+Upgrading to the per-site stores release (unreleased):
+
+- **Order: migrate, then the consumer, then the rest.** Run
+  `npm run db:migrate:remote` (migration 0022 adds `sites.store` and
+  `site_store_moves`), then `npm run deploy:all`, which deploys `consumer`
+  first. The consumer defines the `SiteStore` Durable Object the other workers
+  bind to, and it reads both the old one-event-per-message and the new
+  one-request-per-message queue format. An old consumer behind a new ingest
+  would drop the new messages, so if you deploy workers one by one, do the
+  consumer first.
+- **New cron trigger** `*/5 * * * *` (store moves). `npm run deploy:cron`
+  creates it. Do not add it by hand in the dashboard.
+- **Nothing moves by itself.** Every site stays in D1 (`store = 'd1'`) until you
+  move it. The write-path changes (batched upserts, exactly-once redelivery,
+  per-message retry with backoff, 10% log sampling on ingest) apply to all sites.
+
+Upgrading a pre-0.1.0 deployment (fresh installs get all migrations in step 6
 and can skip this list):
 
 - **Run the migrations BEFORE deploying the workers.** This is the one step

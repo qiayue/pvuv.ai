@@ -1,6 +1,8 @@
 # pvuv.ai consumer worker — Queue consumer  (PROJECT_PLAN.md §2, §18.3)
-#   Batch-writes events from INGEST_QUEUE into D1 events_YYYYMM,
-#   incrementally updates sessions / identities / visitor_profiles.
+#   Writes events from INGEST_QUEUE into each site's store — D1 events_YYYYMM
+#   + sessions / identities / visitor_profiles, or the site's own Durable
+#   Object once it has been moved there (docs/SCALING.md). Also DEFINES the
+#   SiteStore Durable Object class that api / console / cron bind to.
 #
 # All ids are PLACEHOLDERS — see root wrangler.toml for security notes.
 
@@ -11,17 +13,31 @@ account_id = "PLACEHOLDER_ACCOUNT_ID"
 
 [[queues.consumers]]
 queue = "pvuv-ingest"
-# modest batch so all of one batch's statements (≈3–4 per event) fit in a
-# single atomic D1 batch() — see the consumer's exactly-once note
-max_batch_size = 50
+# 100 is the Queues maximum. Per-session/per-visitor upserts are merged within
+# a batch, so a bigger batch means fewer D1 statements per event.
+max_batch_size = 100
 max_batch_timeout = 5
-max_retries = 3
+# a failed message is retried with backoff (5 s doubling, 30 s doubling when a
+# store reports overloaded) — enough attempts to ride out a few minutes of a
+# busy D1 instead of dropping into the dead-letter queue after seconds
+max_retries = 10
 dead_letter_queue = "pvuv-ingest-dlq"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "pvuv-db"
 database_id = "PLACEHOLDER_D1_DATABASE_ID"
+
+# Per-site stores (docs/SCALING.md). One SQLite-backed Durable Object per site
+# that the owner has moved out of D1; unused (and free) until then.
+# Do NOT edit or remove this migration once deployed — add new ones below it.
+[[durable_objects.bindings]]
+name = "SITE_STORE"
+class_name = "SiteStore"
+
+[[migrations]]
+tag = "v1-site-store"
+new_sqlite_classes = ["SiteStore"]
 
 [observability]
 enabled = true

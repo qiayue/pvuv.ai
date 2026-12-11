@@ -33,7 +33,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DRY = process.argv.includes('--dry-run');
-const WORKERS = ['ingest', 'consumer', 'api', 'console', 'cron'];
+// Deploy order matters: the consumer first — it defines the SiteStore Durable
+// Object the others bind to, and it must understand the packed queue messages
+// the new ingest sends before that ingest goes live.
+const WORKERS = ['consumer', 'ingest', 'api', 'console', 'cron'];
 const TOMLS = ['wrangler.toml', ...WORKERS.map((w) => `workers/${w}/wrangler.toml`)];
 
 /** `--flag value` or `--flag=value` from argv. */

@@ -67,6 +67,7 @@ pvuv.ai 是一个跑在 Cloudflare 边缘的轻量统计平台。它不只统计
 - 控制台支持 7 种语言（English、中文、日本語、한국어、Deutsch、Français、Español），前端即时切换
 - 一键导出仪表盘展示的全部数据（JSON）
 - 可配置的 D1 数据保留策略与存储面板，访问量大的站点也能稳在 D1 限额内
+- 单站独立存储：把大流量站点搬进它自己的 SQLite Durable Object，不再和其他站排队写入（[`docs/scaling-plan.zh-CN.md`](./docs/scaling-plan.zh-CN.md)）
 - 可选的爬虫分类（搜索引擎 / AI 训练 / SEO / 广告验证），来自导入的公开爬虫目录
 
 ## 架构

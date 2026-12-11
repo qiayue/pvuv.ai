@@ -67,6 +67,7 @@ Most self-hosted analytics tools count traffic but treat every request as real. 
 - Console in 7 languages (English, 中文, 日本語, 한국어, Deutsch, Français, Español), switchable client-side
 - One-click export of everything the dashboard shows, as JSON
 - Configurable D1 retention with a storage panel, so a busy site stays inside D1's limits
+- Per-site stores: move a high-traffic site into its own SQLite Durable Object so it stops queuing behind the others ([`docs/SCALING.md`](./docs/SCALING.md))
 - Optional crawler categorisation (search vs AI-training vs SEO vs ad verification) from an imported public bot directory
 
 ## Architecture

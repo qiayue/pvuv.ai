@@ -532,8 +532,53 @@ async function loadStorage() {
       <div class="card"><div class="v">${fmt(d.profiles)}</div><div class="k">${te('Visitor profiles')}</div><div class="h">${te('idle limit')} ${win(r.profiles_idle_days)}</div></div>
     </div>
     <table><tr><th>${te('Month')}</th><th class="num">${te('Rows')}</th><th class="num">${te('heartbeats')}</th><th class="num">${te('bot / crawler')}</th><th class="num">${te('Est. size')}</th></tr>${rows || `<tr><td colspan="5" class="muted">${te('no data yet')}</td></tr>`}</table>
-    <p class="muted" style="font-size:12px;margin:10px 0 0">${te('Windows:')} ${te('raw events')} <b>${win(r.raw_events_days)}</b> · ${te('heartbeats')} <b>${win(r.pulse_events_days)}</b> · ${te('bot / crawler')} <b>${win(r.bot_events_days)}</b> · ${te('idle profiles')} <b>${win(r.profiles_idle_days)}</b>. ${te('The daily job applies them at 03:30 UTC; whole months past the raw window are dropped at once, the rest is trimmed in batches.')}</p>`;
+    <p class="muted" style="font-size:12px;margin:10px 0 0">${te('Windows:')} ${te('raw events')} <b>${win(r.raw_events_days)}</b> · ${te('heartbeats')} <b>${win(r.pulse_events_days)}</b> · ${te('bot / crawler')} <b>${win(r.bot_events_days)}</b> · ${te('idle profiles')} <b>${win(r.profiles_idle_days)}</b>. ${te('The daily job applies them at 03:30 UTC; whole months past the raw window are dropped at once, the rest is trimmed in batches.')}</p>`
+    + storesHtml(d);
 }
+
+// --- per-site stores (docs/SCALING.md) ---------------------------------------
+const PHASE_LABEL = { wait: 'Starting…', copy: 'Copying history…', settle: 'Waiting for open visits to end…', final: 'Final check…', cleanup: 'Cleaning up the old copy…', done: 'Done', failed: 'Stopped' };
+const MODE_LABEL = { 'd1': 'Shared D1', 'd1>do': 'Moving to own store', 'do': 'Own store', 'do>d1': 'Moving back to D1' };
+const bytesTxt = (b) => b == null ? '—' : b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : (b / 1048576).toFixed(1) + ' MB';
+function storesHtml(d) {
+  if (!d.stores_available) {
+    return `<p class="muted" style="font-size:12px;margin:14px 0 0">${te('Per-site stores are not set up on this deployment: add the SITE_STORE binding to the worker configs (DEPLOY.md, “Per-site stores”) and redeploy.')}</p>`;
+  }
+  const list = d.stores || [];
+  if (!list.length) return '';
+  const rows = list.map((s) => {
+    const m = s.move;
+    const active = m && !['done', 'failed'].includes(m.phase);
+    let act = '';
+    if (active && ['wait', 'copy', 'settle', 'final'].includes(m.phase)) act = `<button type="button" class="storeAct" data-site="${esc(s.site_id)}" data-action="cancel">${te('Cancel move')}</button>`;
+    else if (!active && s.mode === 'd1') act = `<button type="button" class="storeAct" data-site="${esc(s.site_id)}" data-action="to_do">${te('Move to own store')}</button>`;
+    else if (!active && s.mode === 'do') act = `<button type="button" class="storeAct" data-site="${esc(s.site_id)}" data-action="to_d1">${te('Move back to D1')}</button>`;
+    const phase = m ? `${te(PHASE_LABEL[m.phase] || m.phase)}${m.error ? ` · <span class="err" style="display:inline">${esc(m.error)}</span>` : ''}` : '';
+    return `<tr><td>${esc(s.name)} <span class="muted">${esc(s.site_id)}</span></td><td>${te(MODE_LABEL[s.mode] || s.mode)}</td>
+      <td class="num">${bytesTxt(s.bytes)}</td><td class="muted" style="font-size:12px">${phase}</td><td>${act}</td></tr>`;
+  }).join('');
+  return `<div style="margin-top:18px"><strong style="font-size:13px;color:#c7cdd8">${te('Per-site stores')}</strong>
+    <span style="font-size:12px;color:#8b93a1">${te(' — a busy site can keep its analytics in its own database (a Cloudflare Durable Object) instead of the shared D1: it stops slowing the other sites down and gets its own 10 GB. A move copies the history in the background and takes about a day; dashboards keep working throughout.')}</span></div>
+    <table style="margin-top:8px"><tr><th>${te('Site')}</th><th>${te('Storage')}</th><th class="num">${te('Own store size')}</th><th>${te('Move')}</th><th></th></tr>${rows}</table>`;
+}
+document.getElementById('storageState').addEventListener('click', async (e) => {
+  const b = e.target.closest('.storeAct');
+  if (!b) return;
+  const action = b.dataset.action;
+  const q = { to_do: "Move this site's analytics into its own store? History is copied in the background (about a day); nothing is lost and you can move it back later.", to_d1: "Move this site's analytics back into the shared D1 database? History is copied in the background (about a day).", cancel: 'Cancel this move? The site stays where it was and the partial copy is deleted.' }[action];
+  if (!confirm(t(q))) return;
+  const msg = document.getElementById('storageMsg');
+  b.disabled = true; msg.style.color = ''; msg.textContent = '';
+  try {
+    const r = await guard(await fetch(`/api/sites/${encodeURIComponent(b.dataset.site)}/store`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action }),
+    }));
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { msg.textContent = d.error || t('failed'); b.disabled = false; return; }
+    msg.style.color = '#6ee7a0'; msg.textContent = t('Done. The move runs in the background every 5 minutes — refresh to follow it.');
+    loadStorage();
+  } catch { msg.textContent = t('failed'); b.disabled = false; }
+});
 document.getElementById('storageRefresh').addEventListener('click', loadStorage);
 document.getElementById('storagePurge').addEventListener('click', async () => {
   const msg = document.getElementById('storageMsg'); const btn = document.getElementById('storagePurge');

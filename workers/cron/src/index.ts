@@ -4,6 +4,7 @@
  * Dispatches by cron expression:
  *   "5 * * * *"  → hourly rollup (src/rollup.ts)
  *   "30 3 * * *" → daily population/batch analysis (src/batch.ts) + retention purge
+ *   "*\/5 * * * *" → per-site store mover (shared/storemove.ts)
  *
  * The expressions below MUST match workers/cron/wrangler.toml exactly. They are
  * matched as literal strings, because that is what Cloudflare passes back in
@@ -25,6 +26,7 @@ import { runDailyBatch, isDailyBatchStale } from './batch';
 import { runRetentionPurge } from './retention';
 import { runAnomalyDetection } from './anomaly';
 import { runEdgePull } from './edge';
+import { runMoves } from '../../../shared/storemove';
 
 // NOT exported: a Workers entry module treats every named export as a handler
 // or binding, so exporting a plain string here makes the whole worker fail to
@@ -32,10 +34,13 @@ import { runEdgePull } from './edge';
 // ExportedHandler'".
 const CRON_HOURLY = '5 * * * *';
 const CRON_DAILY = '30 3 * * *';
+const CRON_MOVE = '*/5 * * * *';
 
 export interface Env {
   DB: D1Database;
   BLOCKLIST: KVNamespace;
+  /** per-site stores (shared/store.ts); optional so an older config still runs */
+  SITE_STORE?: DurableObjectNamespace;
 }
 
 export default {
@@ -66,10 +71,16 @@ export default {
         // — it must never be able to hold up or break the ones above.
         try { await runEdgePull(env); } catch (err) { console.error('edge pull failed', err); }
         break;
+      case CRON_MOVE:
+        // per-site store moves (docs/SCALING.md): one D1 read when none is running.
+        // Stays well under the 5-minute spacing so runs do not overlap (a lease
+        // guards each move anyway).
+        await runMoves(env, 200_000);
+        break;
       default:
         console.error(
           `cron: NOTHING RAN — fired with schedule "${event.cron}", which matches no handler. `
-          + `Expected "${CRON_HOURLY}" (hourly rollup) or "${CRON_DAILY}" (daily batch). `
+          + `Expected "${CRON_HOURLY}" (hourly rollup), "${CRON_DAILY}" (daily batch) or "${CRON_MOVE}" (store mover). `
           + 'The worker\'s registered Cron Triggers have drifted from workers/cron/wrangler.toml — '
           + 'delete the triggers in the Cloudflare dashboard and redeploy the cron worker.',
         );

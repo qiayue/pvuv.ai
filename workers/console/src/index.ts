@@ -36,12 +36,16 @@ import { runRetentionPurge, storageReport } from '../../cron/src/retention';
 import { CONFIG } from '../../../shared/config.gen';
 import { LlmError } from './llm';
 import { generateReport, type ReportLang } from './report';
+import { siteDb, storeStub, type StoreEnv } from '../../../shared/store';
+import { startMove, cancelMove, readMove, MoveError } from '../../../shared/storemove';
 
 /** KV key the ingest worker reads the compiled directory from (§6.6). */
 const BOTDIR_KV_KEY = 'botdir:v1';
 
 export interface Env {
   DB: D1Database;
+  /** per-site stores (shared/store.ts); optional so an older config still runs */
+  SITE_STORE?: DurableObjectNamespace;
   SITE_CONFIG: KVNamespace;
   ASSETS: Fetcher;
   /** Secrets via `wrangler secret put` — never in any file. */
@@ -265,19 +269,20 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const match = site?.public_token
       ? (await hmacSign(env.HMAC_KEY, tok)) === (await hmacSign(env.HMAC_KEY, site.public_token)) : false;
     if (!site || site.status !== 'active' || !match) throw new ApiError(404, 'not found');
+    const db = await siteDb(env, siteId);
     const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
     const q = url.searchParams;
     let resp: Response | null = null;
     if (resource === 'meta') resp = json({ name: site.name, timezone: site.timezone });
-    else if (resource === 'overview') resp = json(await overview(env.DB, siteId, period));
-    else if (resource === 'timeseries') resp = json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day'));
-    else if (resource === 'quality') resp = json(await quality(env.DB, siteId, period));
-    else if (resource === 'vitals') resp = json(await vitals(env.DB, siteId, period));
+    else if (resource === 'overview') resp = json(await overview(db, siteId, period));
+    else if (resource === 'timeseries') resp = json(await timeseries(db, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day'));
+    else if (resource === 'quality') resp = json(await quality(db, siteId, period));
+    else if (resource === 'vitals') resp = json(await vitals(db, siteId, period));
     else if (resource === 'breakdown') {
       const dim = q.get('dim') ?? 'page';
       // aggregate dimensions only — nothing session/visitor-granular
       if (!['page', 'source', 'channel', 'country', 'device'].includes(dim)) throw new ApiError(400, 'dim not public');
-      resp = json(await breakdown(env.DB, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10)));
+      resp = json(await breakdown(db, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10)));
     }
     if (!resp) throw new ApiError(404, 'not found');
     // modest shared cache: public pages may be embedded/linked widely
@@ -487,10 +492,10 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   // does. Counts scan the partitions (one COUNT per month), so this is only
   // fetched when the settings panel opens.
   if (request.method === 'GET' && path === '/api/storage') {
-    return json(await storageReport(env.DB));
+    return json({ ...(await storageReport(env.DB)), stores_available: !!env.SITE_STORE, stores: await siteStores(env, user) });
   }
   if (request.method === 'POST' && path === '/api/storage/purge') {
-    const summary = await runRetentionPurge({ DB: env.DB });
+    const summary = await runRetentionPurge(env);
     return json({ ok: summary.errors.length === 0, ...summary });
   }
 
@@ -599,7 +604,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     if (!/^[A-Za-z0-9]{4,16}$/.test(siteId) || !vid) return json({ error: 'bad params' }, 400);
     const owns = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
     if (!owns || owns.owner_id !== user) throw new ApiError(403, 'not your site');
-    return json(await probeEvent(env, siteId, vid, Date.now()));
+    return json(await probeEvent({ ...env, DB: await siteDb(env, siteId) }, siteId, vid, Date.now()));
   }
 
   // one batched row per site for the site grid (see sitesSummary): the list used
@@ -608,17 +613,54 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const rows = await env.DB.prepare(
       "SELECT site_id, timezone FROM sites WHERE owner_id = ? AND name != '__pvuv_selftest'",
     ).bind(user).all<{ site_id: string; timezone: string | null }>();
-    return json(await sitesSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
+    return json(await sitesSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period'), (id) => siteDb(env, id)));
   }
 
   if (path === '/api/sites') {
     if (request.method === 'GET') {
       const rows = await env.DB.prepare(
-        "SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id) AS has_data FROM sites WHERE owner_id = ? AND name != '__pvuv_selftest' ORDER BY created_at DESC",
+        "SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, store, (store != 'd1' OR EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id)) AS has_data FROM sites WHERE owner_id = ? AND name != '__pvuv_selftest' ORDER BY created_at DESC",
       ).bind(user).all();
       return json({ sites: rows.results });
     }
     if (request.method === 'POST') return createSite(request, env, user);
+  }
+
+  // Per-site store (docs/SCALING.md): where this site's analytics live, and
+  // moving it into its own Durable Object or back to D1. The move itself runs
+  // in the cron worker (every 5 min); this only starts, cancels and reports it.
+  const storeMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/store$/);
+  if (storeMatch) {
+    const siteId = storeMatch[1];
+    const site = await env.DB.prepare('SELECT owner_id, store FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string; store: string }>();
+    if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
+    if (request.method === 'POST') {
+      let body: { action?: string };
+      try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+      try {
+        if (body.action === 'to_do') await startMove(env, siteId, 'do');
+        else if (body.action === 'to_d1') await startMove(env, siteId, 'd1');
+        else if (body.action === 'cancel') await cancelMove(env, siteId);
+        else return json({ error: 'action must be to_do, to_d1 or cancel' }, 400);
+      } catch (e) {
+        if (e instanceof MoveError) return json({ error: e.message, code: e.code }, 409);
+        throw e;
+      }
+    } else if (request.method !== 'GET') {
+      return json({ error: 'method not allowed' }, 405);
+    }
+    const mode = (await env.DB.prepare('SELECT store FROM sites WHERE site_id = ?').bind(siteId).first<{ store: string }>())?.store ?? 'd1';
+    const move = await readMove(env, siteId);
+    let size: number | null = null;
+    if (env.SITE_STORE && mode !== 'd1') { try { size = await storeStub(env, siteId).size(); } catch { /* report without size */ } }
+    let state: unknown = null;
+    try { state = move?.state ? JSON.parse(move.state) : null; } catch { /* malformed → omit */ }
+    return json({
+      available: !!env.SITE_STORE,
+      mode,
+      store_bytes: size,
+      move: move ? { target: move.target, phase: move.phase, since: move.since, started_at: move.started_at, updated_at: move.updated_at, finished_at: move.finished_at, error: move.error, state } : null,
+    });
   }
 
   // public-dashboard sharing: enable mints a fresh random token (also rotates
@@ -697,7 +739,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const lang: ReportLang = ai.lang === 'zh' ? 'zh' : 'en';
     let result: { content: string; snapshot: string };
     try {
-      result = await generateReport(env.DB, siteId, site.name, period, {
+      result = await generateReport(await siteDb(env, siteId), siteId, site.name, period, {
         provider: ai.provider, baseUrl: ai.base_url, model: ai.model, apiKey: key,
       }, lang);
     } catch (e) {
@@ -755,47 +797,48 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const site = await env.DB.prepare('SELECT owner_id, timezone FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string; timezone: string }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
 
+    const db = await siteDb(env, siteId);
     // period resolved in the site's own timezone (rollups are keyed on it)
     const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
     const q = url.searchParams;
     const filters = parseFilters(q.get('filters'));
-    if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
-    if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters));
-    if (resource === 'timeseries') return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
+    if (resource === 'realtime') return json(await realtime(db, siteId, Date.now()));
+    if (resource === 'overview') return json(await overview(db, siteId, period, filters));
+    if (resource === 'timeseries') return json(await timeseries(db, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
     if (resource === 'breakdown') {
-      return json(await breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
+      return json(await breakdown(db, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
     }
-    if (resource === 'quality') return json(await quality(env.DB, siteId, period, filters));
-    if (resource === 'vitals') return json(await vitals(env.DB, siteId, period, filters));
-    if (resource === 'ctit') return json(await conversionTiming(env.DB, siteId, period));
-    if (resource === 'adguard') return json(await adguardImpact(env.DB, siteId, period));
-    if (resource === 'edge') return json(await edge(env.DB, siteId, period));
-    if (resource === 'alerts') return json(await alerts(env.DB, siteId, period, filters));
-    if (resource === 'anomalies') return json(await anomalies(env.DB, siteId));
+    if (resource === 'quality') return json(await quality(db, siteId, period, filters));
+    if (resource === 'vitals') return json(await vitals(db, siteId, period, filters));
+    if (resource === 'ctit') return json(await conversionTiming(db, siteId, period));
+    if (resource === 'adguard') return json(await adguardImpact(db, siteId, period));
+    if (resource === 'edge') return json(await edge(db, siteId, period));
+    if (resource === 'alerts') return json(await alerts(db, siteId, period, filters));
+    if (resource === 'anomalies') return json(await anomalies(db, siteId));
     if (resource === 'funnel' || resource === 'funnel_dropoff') {
-      const fsteps = await resolveFunnelSteps(env.DB, siteId, q);
+      const fsteps = await resolveFunnelSteps(db, siteId, q);
       if (resource === 'funnel_dropoff') {
-        return json(await funnelDropoff(env.DB, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
+        return json(await funnelDropoff(db, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
           parseInt(q.get('limit') ?? '50', 10)));
       }
-      return json(await funnel(env.DB, siteId, period, fsteps, filters, { breakdown: q.get('breakdown') }));
+      return json(await funnel(db, siteId, period, fsteps, filters, { breakdown: q.get('breakdown') }));
     }
     if (resource === 'traffic') {
-      return json(await traffic(env.DB, siteId, period, {
+      return json(await traffic(db, siteId, period, {
         verdict: q.get('verdict'),
         minScore: q.has('min_score') ? parseInt(q.get('min_score')!, 10) : undefined,
         limit: parseInt(q.get('limit') ?? '50', 10),
       }, filters));
     }
     if (resource === 'visitors' && !subId) {
-      return json(await visitorsList(env.DB, siteId, period, {
+      return json(await visitorsList(db, siteId, period, {
         path: q.get('path'),
         verdict: q.get('verdict'),
         limit: parseInt(q.get('limit') ?? '50', 10),
       }));
     }
     if (resource === 'visitors' && subId && subResource === 'profile') {
-      return json(await visitorProfile(env.DB, siteId, subId, period));
+      return json(await visitorProfile(db, siteId, subId, period));
     }
     // latest stored AI report + whether generation is available
     if (resource === 'ai_report') {
@@ -996,4 +1039,29 @@ function parseFilters(raw: string | null): Filter[] {
         return values.length ? { dim: f.dim, value: f.value, values } : { dim: f.dim, value: f.value };
       });
   } catch { return []; }
+}
+
+/** Every site's store for the storage panel: mode, size of its own store,
+ *  and the current (or last) move. */
+async function siteStores(env: StoreEnv, owner: string): Promise<Array<{
+  site_id: string; name: string; mode: string; bytes: number | null;
+  move: { target: string; phase: string; error: string | null; updated_at: number; verify: unknown } | null;
+}>> {
+  let rows: { site_id: string; name: string; store: string; target: string | null; phase: string | null; error: string | null; updated_at: number | null; state: string | null }[] = [];
+  try {
+    rows = (await env.DB.prepare(`
+      SELECT s.site_id, s.name, s.store, m.target, m.phase, m.error, m.updated_at, m.state
+      FROM sites s LEFT JOIN site_store_moves m ON m.site_id = s.site_id
+      WHERE s.owner_id = ? AND s.name != '__pvuv_selftest' ORDER BY s.created_at DESC`).bind(owner).all<typeof rows[number]>()).results;
+  } catch { return []; } // migration 0022 not applied yet
+  return Promise.all(rows.map(async (r) => {
+    let bytes: number | null = null;
+    if (env.SITE_STORE && r.store !== 'd1') { try { bytes = await storeStub(env, r.site_id).size(); } catch { /* unknown */ } }
+    let verify: unknown = null;
+    try { verify = r.state ? (JSON.parse(r.state) as { verify?: unknown }).verify ?? null : null; } catch { /* omit */ }
+    return {
+      site_id: r.site_id, name: r.name, mode: r.store, bytes,
+      move: r.phase ? { target: r.target!, phase: r.phase, error: r.error, updated_at: r.updated_at ?? 0, verify } : null,
+    };
+  }));
 }

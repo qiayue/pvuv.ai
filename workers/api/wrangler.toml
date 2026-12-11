@@ -22,5 +22,12 @@ binding = "DB"
 database_name = "pvuv-db"
 database_id = "PLACEHOLDER_D1_DATABASE_ID"
 
+# Per-site stores (docs/SCALING.md) — the class lives in the consumer worker,
+# so deploy pvuv-consumer first.
+[[durable_objects.bindings]]
+name = "SITE_STORE"
+class_name = "SiteStore"
+script_name = "pvuv-consumer"
+
 [observability]
 enabled = true

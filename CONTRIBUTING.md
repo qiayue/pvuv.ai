@@ -61,7 +61,7 @@ with `npm run db:migrate:local`.
 - Describe *what* and *why*; link the related issue.
 - If you change the D1 schema, include a migration in `migrations/` and update
   `shared/schema.sql` and the relevant `PROJECT_PLAN.md` section.
-- Match the existing code style. Before opening a PR, run `npm run typecheck`,
+- Match the existing code style. Before opening a PR, run `npm run typecheck` and `npm test` (Node 22+),
   and `npm run build:sdk` if you touched `sdk/` or `shared/`.
 - Add a line under an `Unreleased` heading in [`CHANGELOG.md`](./CHANGELOG.md)
   for any user-visible change.

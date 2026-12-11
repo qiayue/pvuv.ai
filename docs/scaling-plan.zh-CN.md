@@ -1,9 +1,37 @@
-# 让开源版扛住大流量：借鉴 GeFeiSites 用 Durable Object 的经验（方案稿）
+# 让开源版扛住大流量：借鉴 GeFeiSites 用 Durable Object 的经验
 
-状态：方案，未实现。Cloudflare 限额按官方文档 2026-12-11 核对：
+*English: [SCALING.md](./SCALING.md)*
+
+状态：第 0 步（大部分）和第 1 步**已实现**，第 2 步**没做**，见下面「实现情况」；§1 之后是当初的方案，留作背景。Cloudflare 限额按官方文档 2026-12-11 核对：
 [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)、
 [Durable Objects limits](https://developers.cloudflare.com/durable-objects/platform/limits/)、
 [Queues limits](https://developers.cloudflare.com/queues/platform/limits/)。价格不在这里写，以官方定价页为准。
+
+
+## 实现情况（2026-12-11）
+
+**第 0 步，做了的：**
+
+- consumer 批内合并：同一批里同一个会话 / 访客的多条事件合成一条 upsert，结果和逐条写完全一样（`shared/ingestwrite.ts`，测试逐表核对）。一个 PV 带 5 条 pulse 的会话，从 6 条 sessions upsert 变成 1 条。
+- 写入「恰好一次」：先查这批 eid 哪些已经写过，只给新事件做 upsert；整批一次 D1 `batch()`（原子）。重投的消息什么都不改，计数也不会多加。
+- 队列：`max_batch_size` 100、`max_retries` 10；失败只重试出错的那几条消息，带退避（5 秒起翻倍到 300 秒；DO 报 overloaded 时 30 秒起到 600 秒）。
+- ingest：一个请求的事件装成一条队列消息（`{v:2, rows}`，太大才拆）；站点配置内存缓存 30 秒、黑名单 60 秒；日志抽样 10%。
+- 记账：consumer 每批打一行 `consumer_writes …`（事件数、新事件、写入行数、碰到几个 DO、重试几条）；DO 里一条语句读超过 20 万行打日志。
+
+**第 0 步，没做的：** 删 events 索引（要在真实数据上 EXPLAIN 才能定）；pulse 不进 events / 改上报节奏（会改变停留时长的口径，是产品决定）；`max_concurrency` 没设死（D1 站和 DO 站混在一起，按实际积压再调）。
+
+**第 1 步，做了：** 每站一个 SQLite Durable Object（`SiteStore`），按站开、能搬回去。
+
+- `sites.store`（迁移 0022）：`d1` → `d1>do`（两边写，读 D1）→ `do` → `do>d1`（两边写，读 DO）→ `d1`。
+- `siteDb(env, siteId)` 给出和 D1 用法一样的客户端，按语句里的表名分流：per-site 表（events_*、sessions、identities、visitor_profiles、三张 rollup）去 DO，其他去 D1；一条语句两边的表都碰到就直接报错。`queries.ts` 的 SQL 一行没改。
+- 搬家由 cron 每 5 分钟推进（`shared/storemove.ts`）：等 60 秒模式缓存过期 → 分批拷历史（事件按 eid 恰好一次）→ 等搬家前开始的会话全部结束 → 补拷 + 按月核对事件数 → 切换 → 24 小时后删旧侧原始数据（D1 一直保留 rollup 副本，给站点列表和跨站排名用）。核对 3 次不过就放弃，站点留在原处。界面在 ⚙ 设置 →「存储与保留」。
+- cron：rollup、每日批处理、异常检测、保留清理对 DO 站逐个在对象里跑；批处理水位按站分开。**跨站的人群聚类只在 D1 内部、各 DO 内部做，不跨库**：同一批农场同时打几个 DO 站，会在各站分别被发现，不会合成一个集群。
+
+**第 2 步（单站分片）没做，原因：** 看板有二十多个查询函数（去重计数、中位数、漏斗、访客路径），分片后每个都要改成「各片查完在 Worker 里合并」，出错面比第 1 步大得多。一个对象约 1000 请求/秒，consumer 每次 RPC 带一整批（最多 100 条），请求次数不是瓶颈，瓶颈是一个 SQLite 的写入速度（没压测过，要实测）；而一条 Queue 本身也只有 5000 条消息/秒。真有站到这个量级，再按 §3 的 visitor_id 哈希方案做。
+
+**测试：** `npm test`（Node 22 内置 SQLite，不需要 Cloudflare 账号）核对：两边表结构一致；批内合并 = 逐条写；重投不改数据；所有看板查询 D1 和 DO 结果完全一样；consumer 按模式分流、只重试出错的消息；D1 → DO → D1 完整搬一趟（搬家期间两边写的事件只算一次）不丢数据；取消搬家；cron 在 D1 站和 DO 站混合时都能跑。
+
+**升级顺序：** 先 `npm run db:migrate:remote`（迁移 0022），再**先部署 consumer**（`SiteStore` 类在它里面，别的 worker 绑定它；它也认新旧两种队列消息），然后其他 worker。`npm run deploy:all` 已经按这个顺序。
 
 ## 1. 现在的瓶颈在哪
 

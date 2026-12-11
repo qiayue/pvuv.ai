@@ -24,6 +24,8 @@
  * row table can exceed the per-query time budget.
  */
 
+import type { StoreEnv } from '../../../shared/store';
+import { sitesByStore, ownDb } from './stores';
 import { CONFIG } from '../../../shared/config.gen';
 import { monthSuffix } from '../../../shared/events';
 import { existingEventTables } from './rollup';
@@ -69,7 +71,30 @@ async function trimRows(db: D1Database, table: string, where: string, binds: unk
   return { n, capped: true };
 }
 
-export async function runRetentionPurge(env: { DB: D1Database }, now = Date.now()): Promise<RetentionSummary> {
+/** Purge D1, then every site that lives in its own store (same windows). */
+export async function runRetentionPurge(env: StoreEnv, now = Date.now()): Promise<RetentionSummary> {
+  const s = await purgeOne(env.DB, now, 'D1');
+  if (!env.SITE_STORE) return s;
+  const { own } = await sitesByStore(env);
+  for (const site of own) {
+    try {
+      const r = await purgeOne(ownDb(env, site.site_id), now, `store ${site.site_id}`);
+      s.dropped_partitions.push(...r.dropped_partitions.map((t) => `${site.site_id}:${t}`));
+      s.pulse_rows_deleted += r.pulse_rows_deleted;
+      s.bot_rows_deleted += r.bot_rows_deleted;
+      s.sessions_deleted += r.sessions_deleted;
+      s.profiles_deleted += r.profiles_deleted;
+      s.more_pending ||= r.more_pending;
+      s.errors.push(...r.errors.map((e) => `${site.site_id}: ${e}`));
+    } catch (err) {
+      s.errors.push(`${site.site_id}: ${String(err)}`);
+    }
+  }
+  return s;
+}
+
+async function purgeOne(db: D1Database, now: number, label: string): Promise<RetentionSummary> {
+  const env = { DB: db };
   const s: RetentionSummary = {
     raw_events_days: windowDays('raw_events_days'),
     pulse_events_days: windowDays('pulse_events_days'),
@@ -129,7 +154,7 @@ export async function runRetentionPurge(env: { DB: D1Database }, now = Date.now(
     } catch (err) { s.errors.push(`profiles: ${String(err)}`); }
   }
 
-  console.log(`retention: dropped ${s.dropped_partitions.length} partition(s); trimmed pulse=${s.pulse_rows_deleted} bot=${s.bot_rows_deleted} sessions=${s.sessions_deleted} profiles=${s.profiles_deleted}${s.more_pending ? ' (more pending)' : ''}${s.errors.length ? `; errors: ${s.errors.join(' | ')}` : ''}`);
+  console.log(`retention (${label}): dropped ${s.dropped_partitions.length} partition(s); trimmed pulse=${s.pulse_rows_deleted} bot=${s.bot_rows_deleted} sessions=${s.sessions_deleted} profiles=${s.profiles_deleted}${s.more_pending ? ' (more pending)' : ''}${s.errors.length ? `; errors: ${s.errors.join(' | ')}` : ''}`);
   return s;
 }
 

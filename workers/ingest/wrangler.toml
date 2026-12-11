@@ -36,3 +36,6 @@ database_id = "PLACEHOLDER_D1_DATABASE_ID"
 
 [observability]
 enabled = true
+# ingest sees every pageview; logging all of them is billed by volume.
+# Errors are still logged for the sampled share. Raise to 1 to debug.
+head_sampling_rate = 0.1

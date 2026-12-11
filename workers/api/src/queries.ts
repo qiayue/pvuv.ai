@@ -126,24 +126,34 @@ export async function siteTimezone(db: D1Database, siteId: string): Promise<stri
 // month's. So the cache is bypassed whenever it does not already contain the
 // current month: a month rollover is picked up on the very next request instead
 // of after the TTL, and the TTL only covers the case where nothing can change.
-let partitionCache: { names: string[]; at: number } | null = null;
+//
+// Cached per DATABASE: D1 has one partition list, and every site moved into its
+// own store (shared/store.ts) has its own.
+const partitionCache = new Map<string, { names: string[]; at: number }>();
 const PARTITION_TTL_MS = 60_000;
+
+/** Cache key of a database handle: the store's name for a routed site, else D1. */
+const dbKey = (db: D1Database) => (db as unknown as { store?: { name?: string } }).store?.name ?? '';
 
 /** Existing events_YYYYMM tables overlapping a UTC [startTs, endTs) span. */
 async function eventTables(db: D1Database, startTs: number, endTs: number): Promise<string[]> {
   const now = Date.now();
-  const fresh = partitionCache
-    && now - partitionCache.at < PARTITION_TTL_MS
-    && partitionCache.names.includes(`events_${monthSuffix(now)}`);
+  const key = dbKey(db);
+  let cached = partitionCache.get(key);
+  const fresh = cached
+    && now - cached.at < PARTITION_TTL_MS
+    && cached.names.includes(`events_${monthSuffix(now)}`);
   if (!fresh) {
     const rows = await db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'events_[0-9][0-9][0-9][0-9][0-9][0-9]'")
       .all<{ name: string }>();
-    partitionCache = { names: rows.results.map((r) => r.name), at: now };
+    cached = { names: rows.results.map((r) => r.name), at: now };
+    if (partitionCache.size > 1000) partitionCache.clear();
+    partitionCache.set(key, cached);
   }
   const lo = monthSuffix(startTs);
   const hi = monthSuffix(endTs - 1);
-  return partitionCache!.names
+  return cached!.names
     .filter((n) => { const s = n.slice(7); return s >= lo && s <= hi; })
     .sort();
 }
@@ -396,6 +406,8 @@ export async function sitesSummary(
   db: D1Database,
   sites: { site_id: string; timezone?: string | null }[],
   periodToken: string | null,
+  /** where each site's raw data lives (shared/store.ts siteDb); omitted = all in `db` */
+  dbFor?: (siteId: string) => Promise<D1Database>,
 ): Promise<{ sites: SiteSummary[]; uv_approx: boolean }> {
   const out = new Map<string, SiteSummary>();
   for (const s of sites) out.set(s.site_id, SUMMARY_ZERO(s.site_id));
@@ -409,15 +421,33 @@ export async function sitesSummary(
     (byTz.get(tz) ?? byTz.set(tz, []).get(tz)!).push(s.site_id);
   }
 
+  // the past comes from D1's rollups for every site (a site in its own store
+  // keeps a copy there); today's live part must run where the site's events
+  // are, so a site in its own store is queried on its own
+  const own = new Map<string, D1Database>();
+  if (dbFor) {
+    await Promise.all(sites.map(async (s) => {
+      const d = await dbFor(s.site_id);
+      if (d !== db) own.set(s.site_id, d);
+    }));
+  }
+
   for (const [tz, ids] of byTz) {
     const period = parsePeriod(periodToken, tz);
     const split = hybridSplit(period);
 
-    for (let i = 0; i < ids.length; i += SUMMARY_CHUNK) {
-      const chunk = ids.slice(i, i + SUMMARY_CHUNK);
+    // D1 sites in chunks (one scan per partition), each own-store site alone
+    const groups: { ids: string[]; db: D1Database; past: boolean }[] = [];
+    for (let i = 0; i < ids.length; i += SUMMARY_CHUNK) groups.push({ ids: ids.slice(i, i + SUMMARY_CHUNK), db, past: true });
+    for (const id of ids) {
+      const d = own.get(id);
+      if (d) groups.push({ ids: [id], db: d, past: false });
+    }
+    for (const g of groups) {
+      const chunk = g.ids;
       const marks = chunk.map(() => '?').join(',');
 
-      if (split.hasPast) {
+      if (split.hasPast && g.past) {
         uvApprox = true;
         const rows = await db.prepare(`
           SELECT site_id,
@@ -435,10 +465,12 @@ export async function sitesSummary(
         for (const r of rows.results) addSummary(out, r);
       }
 
-      if (split.today) {
+      const live = chunk.filter((id) => (own.get(id) ?? db) === g.db);
+      if (split.today && live.length) {
         const { startTs, endTs } = split.today;
-        for (const table of await eventTables(db, startTs, endTs)) {
-          const rows = await db.prepare(`
+        const lmarks = live.map(() => '?').join(',');
+        for (const table of await eventTables(g.db, startTs, endTs)) {
+          const rows = await g.db.prepare(`
             SELECT site_id,
               COALESCE(SUM(event = 'pageview'), 0) AS pv,
               COUNT(DISTINCT CASE WHEN event = 'pageview' THEN visitor_id END) AS uv,
@@ -448,9 +480,9 @@ export async function sitesSummary(
               COALESCE(SUM(event = 'pageview' AND verdict = 'bot'), 0) AS bot_count,
               COALESCE(SUM(event = 'pageview' AND verdict = 'crawler'), 0) AS crawler_count
             FROM ${table}
-            WHERE site_id IN (${marks}) AND ts >= ? AND ts < ?
+            WHERE site_id IN (${lmarks}) AND ts >= ? AND ts < ?
             GROUP BY site_id
-          `).bind(...chunk, startTs, endTs).all<SiteSummary>();
+          `).bind(...live, startTs, endTs).all<SiteSummary>();
           for (const r of rows.results) addSummary(out, r);
         }
       }

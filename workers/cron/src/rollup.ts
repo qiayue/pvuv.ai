@@ -42,6 +42,8 @@ function localHour(ts: number, tz: string): number {
 }
 import { FLAG, FAKE_SEARCH_MASK, searchRefDomainSql } from '../../../shared/flags';
 import { monthSuffix, eventsTableName, eventsIndexDDL, ensureEventColumns, RESERVED_EVENTS_SQL } from '../../../shared/events';
+import { syncRollupsToD1 } from '../../../shared/storemove';
+import { sitesByStore, ownDb } from './stores';
 
 export async function runHourlyRollup(env: Env): Promise<void> {
   const now = Date.now();
@@ -52,32 +54,57 @@ export async function runHourlyRollup(env: Env): Promise<void> {
   // been idle past the session window — only then is "no page_leave" final.
   const idleCutoff = now - SESSION_IDLE_MS;
 
-  const sites = await env.DB
-    .prepare("SELECT site_id, COALESCE(timezone, 'UTC') AS timezone FROM sites WHERE status = 'active'")
-    .all<{ site_id: string; timezone: string }>();
+  const { d1, own } = await sitesByStore(env);
 
-  for (const site of sites.results) {
+  // sites in their own store: the rollup runs INSIDE the store (its events are
+  // there) and the result is copied to D1 for the cross-site views
+  for (const site of own) {
+    try {
+      const db = ownDb(env, site.site_id);
+      const ownExisting = await existingEventTables(db);
+      await ensurePartitionSchemaIn(db, ownExisting);
+      const days = rollupDays(now, site.timezone || 'UTC');
+      for (const ymd of days) {
+        const span = localDaySpan(site.timezone || 'UTC', ymd.y, ymd.m0, ymd.d);
+        await rollupSiteDay(db, site.site_id, span.day, span.startTs, span.endTs, ownExisting, idleCutoff);
+      }
+      await syncRollupsToD1(env, site.site_id, days.map((d) => localDaySpan(site.timezone || 'UTC', d.y, d.m0, d.d).day));
+    } catch (err) {
+      // one site's store failing must not stop the rollup for every other site
+      console.error(`rollup: store rollup failed for ${site.site_id}`, err);
+    }
+  }
+
+  for (const site of d1) {
     const tz = site.timezone || 'UTC';
-    const t = localYMD(now, tz);
-    const days = [t];
-    // Yesterday only needs recomputing while it can still change, which is a
-    // bounded window rather than all day:
-    //   * ingest clamps an event's ts to within TS_TOLERANCE (10 min) of the
-    //     moment it arrives, so no event can join yesterday more than ~10 min
-    //     after local midnight;
-    //   * the zero-interaction pass needs yesterday's sessions to be closed,
-    //     which happens SESSION_IDLE (30 min) after its last event.
-    // Both are settled well before 02:00 local, so the runs after that were
-    // recomputing an unchangeable day — measured as roughly half of all the
-    // rollup's database work. The daily batch still rolls yesterday up for
-    // every site (a final, idempotent pass), so a missed run here cannot
-    // leave it stale either.
-    if (localHour(now, tz) <= SETTLE_HOURS) days.push(addDays(t.y, t.m0, t.d, -1));
+    const days = rollupDays(now, tz);
     for (const ymd of days) {
       const span = localDaySpan(tz, ymd.y, ymd.m0, ymd.d);
       await rollupSiteDay(env.DB, site.site_id, span.day, span.startTs, span.endTs, existing, idleCutoff);
     }
   }
+}
+
+/** The local days the hourly job recomputes: today, plus yesterday while it
+ *  can still change.
+ * Yesterday only needs recomputing while it can still change, which is a
+ * bounded window rather than all day:
+ *   * ingest clamps an event's ts to within TS_TOLERANCE (10 min) of the
+ *     moment it arrives, so no event can join yesterday more than ~10 min
+ *     after local midnight;
+ *   * the zero-interaction pass needs yesterday's sessions to be closed,
+ *     which happens SESSION_IDLE (30 min) after its last event.
+ * Both are settled well before 02:00 local, so the runs after that were
+ * recomputing an unchangeable day — measured as roughly half of all the
+ * rollup's database work. The daily batch still rolls yesterday up for
+ * every site (a final, idempotent pass), so a missed run here cannot
+ * leave it stale either.
+ */
+function rollupDays(now: number, tz: string) {
+  const t = localYMD(now, tz);
+  const days = [t];
+  if (localHour(now, tz) <= SETTLE_HOURS) days.push(addDays(t.y, t.m0, t.d, -1));
+  return days;
 }
 
 /**
@@ -94,6 +121,11 @@ export async function runHourlyRollup(env: Env): Promise<void> {
  * partition must not stop the rollup for every site.
  */
 async function ensurePartitionSchema(env: Env, existing: Set<string>): Promise<void> {
+  return ensurePartitionSchemaIn(env.DB, existing);
+}
+
+async function ensurePartitionSchemaIn(db: D1Database, existing: Set<string>): Promise<void> {
+  const env = { DB: db };
   for (const table of existing) {
     const suffix = table.slice('events_'.length);
     try {

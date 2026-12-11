@@ -36,6 +36,9 @@ import { FLAG } from '../../../shared/flags';
 import { monthSuffix, eventsTableName } from '../../../shared/events';
 import { localYMD, localDaySpan, addDays } from '../../../shared/tz';
 import { existingEventTables, rollupSiteDay } from './rollup';
+import { routedDb } from '../../../shared/store';
+import { syncRollupsToD1 } from '../../../shared/storemove';
+import { sitesByStore, type SiteRow } from './stores';
 
 // Two watermarks so the ONE non-idempotent step (the Welford profile fold) is
 // committed-once independently of the idempotent cluster/re-verdict work: the
@@ -88,33 +91,66 @@ export async function isDailyBatchStale(db: D1Database, now: number): Promise<bo
   return wm != null && now - wm > DAILY_STALE_MS;
 }
 
+/**
+ * One analysis domain: D1 (every site whose analytics live there, analysed
+ * together — cross-site fingerprints included), or one site's own store
+ * (shared/store.ts). A store is analysed on its own: clusters that span a
+ * store-resident site and other sites are not correlated across stores.
+ */
+interface BatchStore {
+  /** D1, or a RoutedDb: per-site tables → the store, settings/flags → D1 */
+  db: D1Database;
+  /** SQL predicate selecting this domain's rows; leads with site_id for the index */
+  scope: string;
+  /** suffix of this domain's watermark keys ('' for D1) */
+  wm: string;
+  /** the sites whose rollups this domain owns */
+  sites: SiteRow[];
+  /** a store: copy the rollup days it recomputed to D1 afterwards */
+  siteId?: string;
+}
+
 export async function runDailyBatch(env: Env): Promise<void> {
-  const db = env.DB;
+  const { d1, own } = await sitesByStore(env);
+  await runBatchIn(env, { db: env.DB, scope: 'site_id IN (SELECT site_id FROM sites)', wm: '', sites: d1 });
+  for (const site of own) {
+    if (!/^[A-Za-z0-9]{4,16}$/.test(site.site_id)) continue; // inlined below; ids are validated at creation
+    try {
+      await runBatchIn(env, { db: routedDb(env, site.site_id), scope: `site_id = '${site.site_id}'`, wm: `:${site.site_id}`, sites: [site], siteId: site.site_id });
+    } catch (err) {
+      console.error(`batch: store analysis failed for ${site.site_id}`, err);
+    }
+  }
+}
+
+async function runBatchIn(env: Env, store: BatchStore): Promise<void> {
+  const db = store.db;
   const now = Date.now();
+  const touched = new Set<string>(); // rollup days recomputed (store only)
   const end = now - SETTLE_LAG_MS;
 
   const existing = await existingEventTables(db);
 
   // ---- 1. Welford profile fold over (profile_wm, end] — ATOMIC, then advance
   //         its own watermark immediately (the only non-idempotent step).
-  const pStart = Math.max((await readWm(db, PROFILE_WM_KEY)) ?? end - DAY_MS, end - 2 * DAY_MS);
+  const pStart = Math.max((await readWm(db, PROFILE_WM_KEY + store.wm)) ?? end - DAY_MS, end - 2 * DAY_MS);
   if (end > pStart) {
     const pTables = tablesFor(pStart, end, existing);
-    if (pTables.length) await updateProfiles(db, pTables, pStart, end);
-    await writeWm(db, PROFILE_WM_KEY, end);
+    if (pTables.length) await updateProfiles(db, pTables, pStart, end, store.scope);
+    await writeWm(db, PROFILE_WM_KEY + store.wm, end);
   }
 
   // ---- cluster analysis over (cluster_wm, end]: all idempotent, so its
   //      watermark advances only at the very end and a failure is safely retried.
-  const wm = await readWm(db, CLUSTER_WM_KEY);
+  const wm = await readWm(db, CLUSTER_WM_KEY + store.wm);
   const start = Math.max(wm ?? end - DAY_MS, end - 2 * DAY_MS);
   if (end <= start) return;
   const tables = tablesFor(start, end, existing);
   if (tables.length === 0) {
-    await writeWm(db, CLUSTER_WM_KEY, end);
+    await writeWm(db, CLUSTER_WM_KEY + store.wm, end);
     return;
   }
-  const u = (cols: string, extra = '') => unionOver(tables, cols, start, end, extra);
+  const u = (cols: string, extra = '') => unionOver(tables, cols, start, end, extra, store.scope);
 
   // ---- 2–4. cluster detection ------------------------------------------------
   const P = CONFIG.population;
@@ -184,15 +220,21 @@ export async function runDailyBatch(env: Env): Promise<void> {
   `).bind(P.interval_min_n, P.interval_cv_bot_ceiling).run();
 
   // ---- 7. recompute the daily rollups the re-verdict touched -----------------
-  await recomputeAffectedRollups(db, affectedSites, start, end, existing);
+  // only for sites this domain owns: D1 may still hold a moved site's old rows
+  // for a day, and those must not overwrite the store's rollups
+  const owned = new Set(store.sites.map((x) => x.site_id));
+  await recomputeAffectedRollups(db, new Set([...affectedSites].filter((id) => owned.has(id))), start, end, existing, store.sites, touched);
 
   // Final settle for the previous local day of EVERY site. The hourly job only
   // recomputes yesterday during the couple of hours in which it can still
   // change (see SETTLE_HOURS in rollup.ts); this once-a-day pass means a missed
   // or failed hourly run in that narrow window can never leave a day stale.
-  await settleYesterday(db, existing);
+  await settleYesterday(db, existing, store.sites, touched);
 
-  await writeWm(db, CLUSTER_WM_KEY, end);
+  // a store keeps its rollups inside; D1 holds the copy the cross-site views read
+  if (store.siteId && touched.size) await syncRollupsToD1(env, store.siteId, [...touched]);
+
+  await writeWm(db, CLUSTER_WM_KEY + store.wm, end);
   console.log(`batch: window=${new Date(start).toISOString()}..${new Date(end).toISOString()} clusters=${clusters.length} (block=${clusters.filter((c) => c.action === 'block').length}) sites_reverdicted=${affectedSites.size}`);
 }
 
@@ -208,7 +250,7 @@ function tablesFor(startTs: number, endTs: number, existing: Set<string>): strin
 }
 
 interface Union { sql: string; binds: unknown[] }
-function unionOver(tables: string[], cols: string, startTs: number, endTs: number, extra = ''): Union {
+function unionOver(tables: string[], cols: string, startTs: number, endTs: number, extra = '', scope = 'site_id IN (SELECT site_id FROM sites)'): Union {
   // `site_id IN (SELECT site_id FROM sites)` is not a filter — ingest only
   // accepts events for a registered site, so it selects the same rows. It is
   // there for the PLAN: the partition index is (site_id, ts), so a predicate
@@ -217,7 +259,7 @@ function unionOver(tables: string[], cols: string, startTs: number, endTs: numbe
   // a one-day window). With the leading column supplied, SQLite seeks the
   // window once per site instead.
   const parts = tables.map((t) =>
-    `SELECT ${cols} FROM ${t} WHERE site_id IN (SELECT site_id FROM sites) AND ts > ? AND ts <= ?${extra ? ` AND ${extra}` : ''}`);
+    `SELECT ${cols} FROM ${t} WHERE ${scope} AND ts > ? AND ts <= ?${extra ? ` AND ${extra}` : ''}`);
   return { sql: `(${parts.join(' UNION ALL ')})`, binds: tables.flatMap(() => [startTs, endTs]) };
 }
 
@@ -245,7 +287,7 @@ async function writeWm(db: D1Database, key: string, ts: number): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function updateProfiles(
-  db: D1Database, tables: string[], startTs: number, endTs: number,
+  db: D1Database, tables: string[], startTs: number, endTs: number, scope: string,
 ): Promise<void> {
   // Welford parallel-merge of each visitor's window interval stats into the
   // stored aggregate — a SINGLE set-based UPDATE...FROM (no per-visitor
@@ -259,7 +301,7 @@ async function updateProfiles(
   // page_pulse is machine-scheduled (fixed backoff cadence) — folding it into
   // the interval stats would make every real human look mechanically timed and
   // collapse interval_cv toward 0, tripping the bot-timing rule on everyone.
-  const uv = unionOver(tables, 'site_id, visitor_id, ts', startTs, endTs, "event != 'page_pulse'");
+  const uv = unionOver(tables, 'site_id, visitor_id, ts', startTs, endTs, "event != 'page_pulse'", scope);
   const merge = db.prepare(`
     UPDATE visitor_profiles AS vp SET
       interval_m2 = CASE WHEN vp.interval_n + w.n > 0
@@ -319,7 +361,7 @@ async function updateProfiles(
     UPDATE visitor_profiles SET sessions_count = sessions_count + w.n
     FROM (
       SELECT site_id, visitor_id, COUNT(*) AS n FROM sessions
-      WHERE site_id IN (SELECT site_id FROM sites) AND started_at > ?1 AND started_at <= ?2
+      WHERE ${scope} AND started_at > ?1 AND started_at <= ?2
       GROUP BY site_id, visitor_id
     ) AS w
     WHERE visitor_profiles.site_id = w.site_id AND visitor_profiles.visitor_id = w.visitor_id
@@ -669,18 +711,16 @@ async function sessionDriftReverdict(
 // ---------------------------------------------------------------------------
 
 /** Roll up the previous local day for every active site, once. Idempotent. */
-async function settleYesterday(db: D1Database, existing: Set<string>): Promise<void> {
+async function settleYesterday(db: D1Database, existing: Set<string>, sites: SiteRow[], touched: Set<string>): Promise<void> {
   const now = Date.now();
-  const sites = await db
-    .prepare("SELECT site_id, COALESCE(timezone, 'UTC') AS timezone FROM sites WHERE status = 'active'")
-    .all<{ site_id: string; timezone: string }>();
-  for (const s of sites.results) {
+  for (const s of sites) {
     const tz = s.timezone || 'UTC';
     const t = localYMD(now, tz);
     const y = addDays(t.y, t.m0, t.d, -1);
     const span = localDaySpan(tz, y.y, y.m0, y.d);
     try {
       await rollupSiteDay(db, s.site_id, span.day, span.startTs, span.endTs, existing);
+      touched.add(span.day);
     } catch (err) {
       console.error(`batch: settle rollup failed for ${s.site_id} ${span.day}`, err);
     }
@@ -689,14 +729,10 @@ async function settleYesterday(db: D1Database, existing: Set<string>): Promise<v
 
 async function recomputeAffectedRollups(
   db: D1Database, siteIds: Set<string>, startTs: number, endTs: number, existing: Set<string>,
+  sites: SiteRow[], touched: Set<string>,
 ): Promise<void> {
   if (siteIds.size === 0) return;
-  const ids = [...siteIds];
-  const rows = await db.prepare(
-    `SELECT site_id, COALESCE(timezone, 'UTC') AS timezone FROM sites WHERE site_id IN (${ids.map(() => '?').join(',')})`,
-  ).bind(...ids).all<{ site_id: string; timezone: string }>();
-
-  for (const s of rows.results) {
+  for (const s of sites.filter((x) => siteIds.has(x.site_id))) {
     const tz = s.timezone || 'UTC';
     // every site-local day overlapping the window, PLUS the day before it: a
     // re-verdicted session is bucketed by its started_at, which can precede the
@@ -708,6 +744,7 @@ async function recomputeAffectedRollups(
     for (let i = 0; i < 7; i++) {
       const span = localDaySpan(tz, d.y, d.m0, d.d);
       await rollupSiteDay(db, s.site_id, span.day, span.startTs, span.endTs, existing);
+      touched.add(span.day);
       if (d.y === last.y && d.m0 === last.m0 && d.d === last.d) break;
       d = addDays(d.y, d.m0, d.d, 1);
     }

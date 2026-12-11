@@ -358,6 +358,7 @@ Body: { s, vid, sid, x{...}, state(来自签名Cookie) }
 
 - **原始层**：`events_YYYYMM` 按月分表；`sessions`；`identities`；`visitor_profiles`。
 - **聚合层**：`rollup_page_daily`、`rollup_source_daily`、`rollup_site_daily`。面板 95% 查聚合表。
+- **原始层放在哪**：默认在共用的 D1。流量大的站可以把原始层和它自己那份聚合层搬进单独的 SQLite Durable Object（`SiteStore`）；`sites.store` 记录放在哪（迁移 0022），D1 保留一份它的 rollup 给跨站视图用，搬家进度记在 `site_store_moves`。见 [docs/scaling-plan.zh-CN.md](./docs/scaling-plan.zh-CN.md)。
 - **外部层（可选）**：`rollup_edge_daily`、`rollup_edge_agent_daily`——Cloudflare 边缘请求数（§6.7）。只有配置了 Cloudflare API 令牌才会写入，否则为空，且永远不与上面任何一层做 join。
 
 ### 9.2 D1 Schema（M1 建表 DDL）

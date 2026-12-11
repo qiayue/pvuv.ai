@@ -27,13 +27,21 @@ kv_namespaces = [
 [triggers]
 crons = [
   "5 * * * *",   # hourly rollup (at :05, after the hour closes)
-  "30 3 * * *"   # daily population/batch analysis + retention
+  "30 3 * * *",  # daily population/batch analysis + retention
+  "*/5 * * * *"  # per-site store mover (no-op unless a site is being moved)
 ]
 
 [[d1_databases]]
 binding = "DB"
 database_name = "pvuv-db"
 database_id = "PLACEHOLDER_D1_DATABASE_ID"
+
+# Per-site stores (docs/SCALING.md) — the class lives in the consumer worker,
+# so deploy pvuv-consumer first.
+[[durable_objects.bindings]]
+name = "SITE_STORE"
+class_name = "SiteStore"
+script_name = "pvuv-consumer"
 
 [observability]
 enabled = true

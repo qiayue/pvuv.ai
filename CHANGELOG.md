@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 breaking changes, always with a D1 migration and upgrade notes in
 [`DEPLOY.md`](https://github.com/qiayue/pvuv.ai/blob/main/DEPLOY.md)).
 
+## [Unreleased]
+
+### Scaling
+- **Per-site stores**: a busy site can keep its events, sessions, profiles and
+  identities in its own SQLite Durable Object instead of the shared D1, so it no
+  longer queues behind other sites and has its own size limit. Moved from the
+  console (⚙ Settings → Storage & retention) with no downtime, and can be moved
+  back. Migration 0022. See [`docs/SCALING.md`](./docs/SCALING.md).
+- Consumer: one atomic D1 batch per queue batch, sessions/profiles upserted once
+  per session/visitor per batch, exactly-once on redelivery, retries only the
+  failed messages with backoff, and logs one `consumer_writes` line per batch.
+- Ingest: one queue message per request instead of one per event; site config
+  and blocklist answers cached in memory; logs sampled at 10%.
+- `npm test`: D1-vs-store equivalence tests on Node's built-in SQLite.
+- **Upgrade order matters**: migrate, then deploy `consumer` before the other
+  workers (`npm run deploy:all` does). See DEPLOY.md.
+
 ## [0.1.0] — 2026-11-03
 
 First open-source release: a self-hosted, Cloudflare Workers + D1 deployment of

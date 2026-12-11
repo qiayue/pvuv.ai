@@ -60,7 +60,8 @@ CREATE TABLE sites (
   timezone        TEXT DEFAULT 'UTC',        -- display/aggregation tz, IMMUTABLE (added by 0004)
   engaged_seconds INTEGER NOT NULL DEFAULT 15, -- GA4 engagement dwell threshold, set at creation (added by 0006)
   shadow_until    INTEGER,                   -- record-only until this instant, then enforce ads (added by 0008)
-  public_token    TEXT                       -- non-NULL = read-only public dashboard enabled (added by 0016)
+  public_token    TEXT,                      -- non-NULL = read-only public dashboard enabled (added by 0016)
+  store           TEXT NOT NULL DEFAULT 'd1' -- d1 | d1>do | do | do>d1: where the site's analytics live (added by 0022)
 );
 
 -- raw events (monthly-partitioned; initial month 202607)
@@ -249,4 +250,18 @@ CREATE TABLE ai_reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   site_id TEXT, period TEXT, kind TEXT,
   content TEXT, data_snapshot TEXT, created_at INTEGER
+);
+
+-- per-site store moves (migration 0022) — see that file and docs/SCALING.md
+CREATE TABLE site_store_moves (
+  site_id     TEXT PRIMARY KEY,
+  target      TEXT NOT NULL,
+  phase       TEXT NOT NULL,
+  since       INTEGER NOT NULL,
+  state       TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  started_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  finished_at INTEGER,
+  error       TEXT
 );
